@@ -1,0 +1,29 @@
+[Unit]
+Description=Linux Agentic Log Monitor
+After=network.target ollama.service
+Wants=ollama.service
+
+[Service]
+Type=simple
+User=%i
+WorkingDirectory=%h/linux_agent
+Environment=OLLAMA_HOST=http://localhost:11434
+Environment=AGENT_MODEL=qwen2.5-coder:14b
+Environment=AGENT_LOGFILE=/var/log/app.log
+Environment=AGENT_DATA_DIR=%h/agent_logs
+ExecStart=%h/linux_agent/venv/bin/python3 %h/linux_agent/agent.py monitor
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

@@ -15,6 +15,7 @@ How it works:
 """
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -23,29 +24,96 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import requests  # pip install requests
 
 # ── Configuration ────────────────────────────────────────────────────────────
 
-CONFIG = {
-    "ollama_host":    "http://localhost:11434",
-    "model":          "qwen2.5-coder:14b",   # change to your model
-    "logfile":        "/logfile.log",
-    "watch_journals": ["hvsm", "syslog", "kernel"],  # systemd units to watch
-    "check_interval": 30,       # seconds
-    "max_iterations": 5,        # max agentic loop iterations per event
-    "report_dir":     Path.home() / "logs" / "agent_reports",
-    "stats_file":     Path.home() / "logs" / "agent_stats.json",
-    "dashboard_file": Path.home() / "logs" / "agent_dashboard.html",
-    "auto_actions":   False,    # True = skip human gate (DANGEROUS)
-    "thresholds": {
-        "cpu_critical":    90,  # %
-        "mem_critical":    90,  # %
-        "disk_critical":   85,  # %
-        "load_critical":   8.0,
-    },
-}
+def _env_bool(name: str, default: bool) -> bool:
+    v = os.getenv(name)
+    if v is None:
+        return default
+    v = v.strip().lower()
+    if v in {"1", "true", "yes", "y", "on"}:
+        return True
+    if v in {"0", "false", "no", "n", "off"}:
+        return False
+    raise ValueError(f"Invalid boolean for {name}: {v!r}")
+
+
+def _env_int(name: str, default: int, *, min_value: int | None = None, max_value: int | None = None) -> int:
+    v = os.getenv(name)
+    if v is None or not v.strip():
+        n = default
+    else:
+        n = int(v)
+    if min_value is not None and n < min_value:
+        raise ValueError(f"{name} must be >= {min_value}")
+    if max_value is not None and n > max_value:
+        raise ValueError(f"{name} must be <= {max_value}")
+    return n
+
+
+def _env_float(name: str, default: float, *, min_value: float | None = None, max_value: float | None = None) -> float:
+    v = os.getenv(name)
+    if v is None or not v.strip():
+        n = default
+    else:
+        n = float(v)
+    if min_value is not None and n < min_value:
+        raise ValueError(f"{name} must be >= {min_value}")
+    if max_value is not None and n > max_value:
+        raise ValueError(f"{name} must be <= {max_value}")
+    return n
+
+
+def _env_path(name: str, default: Path) -> Path:
+    v = os.getenv(name)
+    return Path(v).expanduser() if v else default
+
+
+def load_config() -> dict[str, Any]:
+    """
+    Production defaults are environment-driven.
+    This keeps the repo self-contained and systemd-friendly.
+    """
+    data_dir = _env_path("AGENT_DATA_DIR", Path.home() / "agent_logs")
+    logfile = _env_path("AGENT_LOGFILE", Path.home() / "app.log")
+
+    cfg: dict[str, Any] = {
+        "ollama_host": os.getenv("OLLAMA_HOST", "http://localhost:11434").rstrip("/"),
+        "model": os.getenv("AGENT_MODEL", "qwen2.5-coder:14b"),
+        "logfile": str(logfile),
+        "watch_journals": [x.strip() for x in os.getenv("AGENT_WATCH_JOURNALS", "syslog,kernel").split(",") if x.strip()],
+        "check_interval": _env_int("AGENT_INTERVAL", 30, min_value=1, max_value=3600),
+        "max_iterations": _env_int("AGENT_MAX_ITER", 5, min_value=1, max_value=20),
+        "data_dir": data_dir,
+        "report_dir": data_dir / "reports",
+        "stats_file": data_dir / "stats.json",
+        "dashboard_file": data_dir / "dashboard.html",
+        "auto_actions": _env_bool("AGENT_AUTO_ACTIONS", False),  # True skips human gate (dangerous)
+        "ollama_timeout_s": _env_int("AGENT_OLLAMA_TIMEOUT", 120, min_value=5, max_value=600),
+        "ollama_retries": _env_int("AGENT_OLLAMA_RETRIES", 3, min_value=0, max_value=10),
+        "thresholds": {
+            "cpu_critical": _env_int("AGENT_CPU_CRITICAL", 90, min_value=1, max_value=100),
+            "mem_critical": _env_int("AGENT_MEM_CRITICAL", 90, min_value=1, max_value=100),
+            "disk_critical": _env_int("AGENT_DISK_CRITICAL", 85, min_value=1, max_value=100),
+            "load_critical": _env_float("AGENT_LOAD_CRITICAL", 8.0, min_value=0.1),
+        },
+    }
+
+    cfg["data_dir"].mkdir(parents=True, exist_ok=True)
+    cfg["report_dir"].mkdir(parents=True, exist_ok=True)
+    return cfg
+
+
+CONFIG = load_config()
+
+
+_logger = logging.getLogger("linux_agent_monitor")
+if not _logger.handlers:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # ── Colors ────────────────────────────────────────────────────────────────────
 
@@ -56,6 +124,11 @@ BL = "\033[1m";     NC = "\033[0m"
 def pr(color, label, msg):
     ts = datetime.now().strftime("%H:%M:%S")
     print(f"{color}{BL}[{ts}] [{label}]{NC} {msg}")
+    try:
+        level = {"INFO ": logging.INFO, "WARN ": logging.WARNING, "ERROR": logging.ERROR}.get(label, logging.INFO)
+        _logger.log(level, f"[{label.strip()}] {msg}")
+    except Exception:
+        pass
 
 def info(m):  pr(G,  "INFO ", m)
 def warn(m):  pr(Y,  "WARN ", m)
@@ -232,35 +305,53 @@ def safe_action(name, description, risk):
     return decorator
 
 
+_SERVICE_RE = re.compile(r"^[a-zA-Z0-9_.@:-]+$")
+
+
 @safe_action("restart_service",
              "Restart a systemd service",
              risk="MEDIUM")
 def restart_service(service: str) -> str:
+    if not _SERVICE_RE.match(service or ""):
+        raise ValueError("Invalid service name")
     result = subprocess.run(
-        ["sudo", "systemctl", "restart", service],
+        ["systemctl", "restart", service],
         capture_output=True, text=True, timeout=30
     )
-    return result.stdout + result.stderr or f"Service {service} restarted"
+    out = (result.stdout or "") + (result.stderr or "")
+    if result.returncode != 0:
+        raise RuntimeError(out.strip() or f"systemctl restart failed (code {result.returncode})")
+    return out.strip() or f"Service {service} restarted"
 
 
 @safe_action("kill_process",
              "Kill a process by PID",
              risk="HIGH")
 def kill_process(pid: int) -> str:
+    pid_i = int(pid)
+    if pid_i <= 1:
+        raise ValueError("Refusing to signal PID <= 1")
     result = subprocess.run(
-        ["kill", "-15", str(pid)],
+        ["kill", "-15", str(pid_i)],
         capture_output=True, text=True, timeout=5
     )
-    return f"SIGTERM sent to PID {pid}: {result.returncode}"
+    if result.returncode != 0:
+        raise RuntimeError((result.stderr or "").strip() or f"kill failed (code {result.returncode})")
+    return f"SIGTERM sent to PID {pid_i}"
 
 
 @safe_action("clear_log",
              "Archive and clear the log file",
              risk="LOW")
 def clear_log(**kwargs) -> str:
-    archive = Path(CONFIG["logfile"]).parent / f"logfile_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
-    shutil.copy(CONFIG["logfile"], archive)
-    open(CONFIG["logfile"], "w").close()
+    log = Path(CONFIG["logfile"])
+    log.parent.mkdir(parents=True, exist_ok=True)
+    if log.exists():
+        archive = log.parent / f"logfile_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+        shutil.copy(str(log), str(archive))
+    else:
+        archive = None
+    log.write_text("")
     return f"Log archived to {archive} and cleared"
 
 
@@ -268,11 +359,12 @@ def clear_log(**kwargs) -> str:
              "Drop Linux page/slab cache (safe, non-destructive)",
              risk="LOW")
 def free_cache(**kwargs) -> str:
-    result = subprocess.run(
-        ["sudo", "sh", "-c", "echo 3 > /proc/sys/vm/drop_caches"],
-        capture_output=True, text=True, timeout=5
-    )
-    return "Page cache cleared" if result.returncode == 0 else result.stderr
+    path = Path("/proc/sys/vm/drop_caches")
+    try:
+        path.write_text("3\n")
+        return "Page cache cleared"
+    except Exception as e:
+        raise RuntimeError(f"Failed to drop caches (need root?): {e}")
 
 
 # ── Ollama Agent ──────────────────────────────────────────────────────────────
@@ -329,31 +421,34 @@ def build_tool_list() -> str:
 
 def call_ollama(messages: list) -> dict:
     """Call Ollama and parse JSON response."""
-    try:
-        resp = requests.post(
-            f"{CONFIG['ollama_host']}/api/chat",
-            json={
-                "model": CONFIG["model"],
-                "messages": messages,
-                "stream": False,
-                "format": "json",
-                "options": {"temperature": 0.1}
-            },
-            timeout=120
-        )
-        resp.raise_for_status()
-        content = resp.json()["message"]["content"]
+    last_err: Exception | None = None
+    url = f"{CONFIG['ollama_host']}/api/chat"
+    payload = {
+        "model": CONFIG["model"],
+        "messages": messages,
+        "stream": False,
+        "format": "json",
+        "options": {"temperature": 0.1},
+    }
 
-        # Strip markdown fences if present
-        content = re.sub(r"```json\s*|\s*```", "", content).strip()
-        return json.loads(content)
+    for attempt in range(CONFIG["ollama_retries"] + 1):
+        try:
+            resp = requests.post(url, json=payload, timeout=CONFIG["ollama_timeout_s"])
+            resp.raise_for_status()
+            content = resp.json()["message"]["content"]
+            content = re.sub(r"```json\\s*|\\s*```", "", content).strip()
+            return json.loads(content)
+        except json.JSONDecodeError as e:
+            warn(f"JSON parse error from Ollama: {e}")
+            return {"thought": "parse error", "tool_call": None, "diagnosis": None}
+        except requests.RequestException as e:
+            last_err = e
+            wait_s = min(8, 0.5 * (2 ** attempt))
+            warn(f"Ollama call failed (attempt {attempt+1}/{CONFIG['ollama_retries']+1}): {e} — retrying in {wait_s:.1f}s")
+            time.sleep(wait_s)
 
-    except json.JSONDecodeError as e:
-        warn(f"JSON parse error: {e}")
-        return {"thought": "parse error", "tool_call": None, "diagnosis": None}
-    except requests.RequestException as e:
-        error(f"Ollama unreachable: {e}")
-        return {"thought": "ollama error", "tool_call": None, "diagnosis": None}
+    error(f"Ollama unreachable after retries: {last_err}")
+    return {"thought": "ollama error", "tool_call": None, "diagnosis": None}
 
 
 def run_tool(name: str, args: dict) -> str:
@@ -699,7 +794,8 @@ def monitor():
     generate_dashboard()
 
     logfile = Path(CONFIG["logfile"])
-    last_size = logfile.stat().st_size if logfile.exists() else 0
+    last_pos = 0
+    last_inode = None
     last_diagnosis = None
 
     info(f"Watching {CONFIG['logfile']} · interval {CONFIG['check_interval']}s")
@@ -713,14 +809,24 @@ def monitor():
             update_stats("total_cycles")
 
             if logfile.exists():
-                current_size = logfile.stat().st_size
+                st = logfile.stat()
+                inode = getattr(st, "st_ino", None)
+                current_size = st.st_size
 
-                if current_size > last_size:
-                    # Read new bytes
+                if last_inode is None:
+                    last_inode = inode
+
+                # Rotation/truncation detection
+                if (inode is not None and last_inode is not None and inode != last_inode) or current_size < last_pos:
+                    info("Log file rotated/replaced/cleared — resetting position")
+                    last_pos = 0
+                    last_inode = inode
+
+                if current_size > last_pos:
                     with open(logfile, "r", errors="replace") as f:
-                        f.seek(last_size)
+                        f.seek(last_pos)
                         new_content = f.read()
-                    last_size = current_size
+                    last_pos = current_size
 
                     # Filter for anomalies
                     anomaly_lines = [
@@ -759,10 +865,6 @@ def monitor():
                             human_gate(diagnosis)
                         else:
                             warn("Agent could not determine diagnosis")
-
-                elif current_size < last_size:
-                    info("Log file rotated/cleared — resetting position")
-                    last_size = 0
 
             print(f"{G}✅ {datetime.now().strftime('%H:%M:%S')}{NC} — "
                   f"Monitoring... next check in {CONFIG['check_interval']}s", end="\r")

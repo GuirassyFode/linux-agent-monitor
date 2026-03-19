@@ -18,8 +18,8 @@ chmod +x "$INSTALL_DIR/agent.py"
 # Python venv + dependency
 echo "Setting up Python environment..."
 python3 -m venv "$VENV"
-"$VENV/bin/pip" install --quiet requests
-echo "✓ Installed: requests"
+"$VENV/bin/pip" install --quiet -r "$SCRIPT_DIR/requirements.txt"
+echo "✓ Installed: dependencies from requirements.txt"
 
 # Launcher wrapper
 cat > "$INSTALL_DIR/run.sh" <<EOF
@@ -32,28 +32,7 @@ chmod +x "$INSTALL_DIR/run.sh"
 # Systemd service (optional)
 read -p "Install as systemd service (auto-start on boot)? (y/n): " SVC
 if [ "$SVC" = "y" ]; then
-    cat | sudo tee /etc/systemd/system/linux-agent.service > /dev/null <<UNIT
-[Unit]
-Description=Linux Agentic Log Monitor
-After=network.target ollama.service
-Wants=ollama.service
-
-[Service]
-Type=simple
-User=$USER
-WorkingDirectory=$INSTALL_DIR
-ExecStart=$INSTALL_DIR/run.sh monitor
-Restart=on-failure
-RestartSec=15
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=linux-agent
-Environment=AGENT_LOGFILE=/var/log/app.log
-Environment=AGENT_MODEL=qwen2.5-coder:14b
-
-[Install]
-WantedBy=multi-user.target
-UNIT
+    sudo install -m 0644 "$SCRIPT_DIR/linux-agent.service" /etc/systemd/system/linux-agent.service
     sudo systemctl daemon-reload
     sudo systemctl enable linux-agent
     echo "✓ Service installed"
